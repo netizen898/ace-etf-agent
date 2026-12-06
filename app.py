@@ -3,7 +3,31 @@ import time
 import traceback
 
 import streamlit as st
-from agent_core import etf_agent_app
+
+# 1. 수입(Import) 예외 처리 (API 키 누락 시 앱 다운 방지)
+try:
+    from agent_core import etf_agent_app
+except Exception as e:
+    st.set_page_config(page_title="ACE ETF AI 상담 에이전트", page_icon="📈", layout="centered")
+    st.error("⚠️ 시스템 초기화 오류: API 키가 설정되지 않았거나 내부 모듈 로드에 실패했습니다.")
+    st.info("💡 배포 환경(Secrets) 또는 .env 파일에 GOOGLE API 키가 정상적으로 입력되었는지 확인해 주세요.")
+    st.stop()
+
+# 2. 앱 전체 일일 사용량 상한선 (요금 폭탄 방지)
+@st.cache_resource
+def get_global_usage():
+    return {"date": time.strftime("%Y-%m-%d"), "count": 0}
+
+global_usage = get_global_usage()
+MAX_GLOBAL_DAILY = 100  # 하루 앱 전체 누적 허용 횟수
+
+def check_limit(state, question, now):
+    if global_usage["count"] >= MAX_GLOBAL_DAILY:
+        return "시스템 일일 전체 질문 한도가 초과되었습니다. 내일 다시 이용해 주세요."
+    # ... (기존 개별 세션 제한 로직) ...
+    
+    global_usage["count"] += 1  # 앱 전체 카운트 1 증가
+    return None
 
 # 사용량 제한 (공개 주소에서 API 사용량이 한꺼번에 소진되는 것을 막음)
 MAX_CHARS = 150        # 질문 한 번의 최대 글자 수
@@ -112,6 +136,7 @@ if prompt := st.chat_input("질문을 입력하세요 (예: ACE 미국배당다�
                 st.stop()
             answer = result["final_answer"]
             answer = re.sub(r"AIza[0-9A-Za-z_-]{30,}", "[보안 마스킹됨]", answer) # API 키 패턴 출력 원천 차단
+            answer = answer.replace("~", "\\~") # 물결표 취소선(마크다운) 깨짐 방지 이스케이프
             intent_tag = result.get("intent", "UNKNOWN")
             st.markdown(answer)
             st.caption(f"시스템 처리 경로: `{intent_tag}` | 검증 재시도: `{result.get('retry_count', 0)}회`")

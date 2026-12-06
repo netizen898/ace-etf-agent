@@ -2,6 +2,7 @@ import os
 import re
 import time
 import traceback
+import csv
 from typing import TypedDict, Literal, List
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
@@ -54,17 +55,24 @@ class StepError(Exception):
         self.step = step
 embeddings = GoogleGenerativeAIEmbeddings(model="models/gemini-embedding-001", google_api_key=API_KEY)
 
-# 2. 로컬에 저장된 Chroma Vector DB 불러오기 + 정형 사내 ETF DB
+# 2. 로컬에 저장된 Chroma Vector DB 불러오기 + 정형 사내 ETF DB (CSV 로드)
 vector_store = Chroma(
     persist_directory="./chroma_db",
     embedding_function=embeddings,
     collection_name="ace_etf_docs"
 )
 
-STRUCTURED_ETF_DB = {
-    "ACE 미국배당다우존스": {"종목코드": "402970", "총보수": "0.01%", "분배주기": "월배당", "위험등급": "2등급(높은 위험)"},
-    "ACE KRX금현물": {"종목코드": "411060", "총보수": "0.50%", "분배주기": "미지급(재투자)", "위험등급": "2등급(높은 위험)"},
-}
+def load_structured_db(filepath="data/structured_etf_db.csv"):
+    db = {}
+    if os.path.exists(filepath):
+        with open(filepath, mode='r', encoding='utf-8-sig') as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                name = row.pop('종목명')
+                db[name] = row
+    return db
+
+STRUCTURED_ETF_DB = load_structured_db()
 COMPETITOR_BRANDS = ["KODEX", "TIGER", "RISE", "KBSTAR", "SOL", "HANARO", "PLUS", "ARIRANG", "KIWOOM"]
 
 def resolve_supported_etf(raw_name: str) -> str:
@@ -101,21 +109,22 @@ class IntentClassification(BaseModel):
     doc_type_filter: Literal["ALL", "투자설명서", "약관", "공시", "FAQ"] = Field(default="ALL")
 
 def rule_based_compliance_node(state: AgentState):
-    # 공백을 제거해 "추 천해", "매 수 할 까" 같은 우회 입력도 차단
     normalized_q = re.sub(r"\s+", "", state["question"])
+    
+    # 원금보장, 수익보장을 제외하고 순수 매수 권유/추천 요구만 차단
     forbidden_patterns = [
-        r"추천해", r"뭐살까", r"매수할까", r"사야돼", r"원금보장", r"수익보장",
-        r"무조건오르", r"확정수익", r"제일좋은종목"
+        r"추천해", r"뭐살까", r"매수할까", r"사야돼", r"제일좋은종목", r"무조건오르", r"확정수익"
     ]
     for pattern in forbidden_patterns:
         if re.search(pattern, normalized_q):
             return {"intent": "COMPLIANCE_BLOCK"}
+            
+    # 사실 확인 목적의 질문(원금/수익 보장 여부)은 차단하지 않고 정상(PENDING) 처리하여 
+    # LLM이 "원금 손실이 발생할 수 있습니다"라고 약관 기반 팩트 답변을 하도록 유도
     return {"intent": "PENDING"}
 
 def invoke_structured_with_fallback(prompt, schema, inputs: dict, step_name: str):
-    models = [llm]
-    if "backup_llm" in globals():
-        models.append(globals()["backup_llm"])
+    models = [primary_llm, backup_llm]
     last_err = None
     for idx, model in enumerate(models):
         try:
@@ -125,9 +134,7 @@ def invoke_structured_with_fallback(prompt, schema, inputs: dict, step_name: str
             last_err = e
             if idx < len(models) - 1:
                 time.sleep(1)
-    if "StepError" in globals():
-        raise globals()["StepError"](step_name) from last_err
-    raise last_err
+    raise StepError(step_name) from last_err
 
 def llm_intent_classifier_node(state: AgentState):
     supported_list = ", ".join(STRUCTURED_ETF_DB.keys())
@@ -144,13 +151,25 @@ def llm_intent_classifier_node(state: AgentState):
         ("system", system_prompt),
         ("human", "{question}")
     ])
-    result = invoke_structured_with_fallback(prompt, IntentClassification, {"question": state["question"]}, "의도 분류")
-    return {
-        "intent": result.intent,
-        "etf_name": result.etf_name,
-        "doc_type_filter": result.doc_type_filter,
-        "retry_count": 0
-    }
+    
+    try:
+        result = invoke_structured_with_fallback(prompt, IntentClassification, {"question": state["question"]}, "의도 분류")
+        return {
+            "intent": result.intent,
+            "etf_name": result.etf_name,
+            "doc_type_filter": result.doc_type_filter,
+            "retry_count": 0
+        }
+    except Exception as e:
+        # LLM 장애 발생 시 서비스 중단 대신 파이썬 규칙 기반 분류로 즉시 우회 (대체 경로 연결)
+        print(f"[경고] LLM 의도 분류 실패. 규칙 기반 대체 경로 실행: {e}")
+        fallback_result = rule_based_intent(state["question"])
+        return {
+            "intent": fallback_result["intent"],
+            "etf_name": fallback_result["etf_name"],
+            "doc_type_filter": fallback_result["doc_type_filter"],
+            "retry_count": 0
+        }
 
 def rule_based_intent(question: str) -> dict:
     """질문에 사내 DB의 ETF 이름(띄어쓰기 무시, 'ACE' 생략 허용)이 있으면 정상 문의, 없으면 재질문."""
@@ -206,9 +225,14 @@ def retrieve_hybrid_node(state: AgentState):
         doc_type = d.metadata.get("doc_type", "PDF문서")
         raw_source = d.metadata.get("source", "알 수 없는 문서")
         source_name = os.path.basename(raw_source)
-        if source_name not in sources:
-            sources.append(source_name)
-        rag_lines.append(f"- [{doc_type}] {d.page_content} (출처: {source_name})")
+        page = d.metadata.get("page")
+        # PyPDF의 0부터 시작하는 page 메타데이터를 실제 쪽 번호(p.1, p.2...)로 변환
+        source_label = f"{source_name} p.{int(page) + 1}" if page is not None else source_name
+
+        if source_label not in sources:
+            sources.append(source_label)
+        ref_num = sources.index(source_label) + 1
+        rag_lines.append(f"[{ref_num}] [{doc_type}] {d.page_content} (출처: {source_label})")
 
     rag_text = "\n".join(rag_lines)
 
@@ -217,7 +241,8 @@ def retrieve_hybrid_node(state: AgentState):
         info = STRUCTURED_ETF_DB[matched_etf]
         db_text = (
             f"[{matched_etf} 사내 정형 DB] 종목코드: {info['종목코드']}, "
-            f"총보수: 연 {info['총보수']}, 분배주기: {info['분배주기']}, 위험등급: {info['위험등급']}"
+            f"총보수: 연 {info['총보수']}, 분배주기: {info['분배주기']}, 위험등급: {info['위험등급']}, "
+            f"기준일: {info.get('기준일', '')}, 안내URL: {info.get('출처 URL', '')}"
         )
 
     return {
@@ -234,18 +259,20 @@ def generate_answer_node(state: AgentState):
     system_prompt = f"""당신은 한국투자신탁운용 ACE ETF 전문 상담 에이전트입니다.
 [필수 준수 규칙]
 1. 반드시 제공된 [참고 Context] 내의 사실과 수치만 사용하여 답변하세요.
-2. Context에 없는 미래 수익률이나 미확인 정보는 추측하지 말고 "제공된 약관 및 상품 정보에서 해당 내용을 확인할 수 없습니다."라고 답하세요.
-3. 답변 끝에 참고한 정확한 문서 출처를 반드시 [출처: 문서명] 형식으로 표기하세요.
-4. 총보수 수치는 반드시 [사내 정형 DB 데이터]의 수치와 일치시켜야 합니다.{retry_msg}"""
+2. Context에 없는 정보는 추측하지 말고 "제공된 정보에서 확인할 수 없습니다."라고 답하세요.
+3. 답변 문장 끝에 참고한 문서의 번호를 반드시 [1], [2] 형식으로 표기하세요. (파일명 직접 입력 금지)
+4. 총보수 등 수치는 반드시 [사내 정형 DB 데이터]의 수치와 일치시켜야 합니다.{retry_msg}"""
 
     prompt = ChatPromptTemplate.from_messages([
         ("system", system_prompt),
         ("human", "[참고 Context]\n{context}\n\n[고객 질문]\n{question}")
     ])
+    
     try:
         res = (prompt | llm).invoke({"context": state["context"], "question": state["question"]})
     except Exception as e:
         raise StepError("답변 작성") from e
+        
     if isinstance(res.content, list):
         draft = "".join(item.get("text", "") if isinstance(item, dict) else str(item) for item in res.content)
     else:
@@ -254,25 +281,46 @@ def generate_answer_node(state: AgentState):
 
 def code_verification_node(state: AgentState):
     draft = state["draft_answer"].strip()
+    context_text = state.get("context", "")
     valid_sources = state["retrieved_sources"]
     errors = []
 
-    # 1. 답변 전체가 짧은 '정보 없음' 폴백일 때만 출처 검사 면제 (혼합 환각 방어)
+    # 1. 답변 전체가 짧은 '정보 없음' 폴백일 때만 출처·수치 검사 면제 (혼합 환각 방어)
     is_pure_fallback = ("확인할 수 없습니다" in draft) and (len(draft) < 120)
 
-    cited = re.findall(r"\[출처:\s*([^\]]+)\]", draft)
     if not is_pure_fallback:
-        if not cited:
-            errors.append("답변에 [출처: 문서명] 표기가 누락되었습니다.")
-        else:
-            # [출처: A, B]처럼 한 괄호에 여러 개를 써도 쉼표로 나눠 하나씩 검사
-            cited_names = [n.strip() for c in cited for n in re.split(r"[,，、]", c) if n.strip()]
-            for name in cited_names:
-                # 부분 일치가 아닌 정확한 문서명 일치 여부 검사
-                if name not in valid_sources:
-                    errors.append(f"허용되지 않은 출처('{name}')가 인용되었습니다. 허용 목록: {valid_sources}")
+        # 1-1. 답변 내 모든 숫자 전수 검증 (Context 존재 여부 대조)
+        # 출처 번호([1], [2])와 문장 맨 앞 목록 번호(1., 2.)는 검증에서 제외
+        text_for_num_check = re.sub(r"\[\d+\]", "", draft)
+        text_for_num_check = re.sub(r"(?m)^\s*\d+\.\s+", "", text_for_num_check)
 
-    # 2. 상품명이 일부("미국배당다우존스")만 추출되어도 DB와 매칭해 총보수 수치 검사
+        draft_raw_nums = re.findall(r"\d+(?:,\d{3})*(?:\.\d+)?", text_for_num_check)
+        context_raw_nums = re.findall(r"\d+(?:,\d{3})*(?:\.\d+)?", context_text)
+        context_num_values = {float(n.replace(",", "")) for n in context_raw_nums}
+
+        checked_nums = set()
+        for raw_n in draft_raw_nums:
+            if raw_n in checked_nums:
+                continue
+            checked_nums.add(raw_n)
+            num_val = float(raw_n.replace(",", ""))
+            if num_val not in context_num_values:
+                errors.append(f"답변에 사용된 수치 '{raw_n}'이(가) 참고 자료(Context)에 존재하지 않습니다.")
+
+        # 1-2. 출처 번호([1], [2]) 유효성 검사 및 실제 '파일명 + 쪽 번호'로 치환
+        cited_nums = re.findall(r"\[(\d+)\]", draft)
+        if not cited_nums:
+            errors.append("답변에 [1], [2] 형태의 출처 번호 표기가 누락되었습니다.")
+        else:
+            for num_str in dict.fromkeys(cited_nums):
+                idx = int(num_str) - 1
+                if idx < 0 or idx >= len(valid_sources):
+                    errors.append(f"존재하지 않는 출처 번호 [{num_str}]이(가) 인용되었습니다. (가능 번호: 1~{len(valid_sources)})")
+                else:
+                    actual_source = valid_sources[idx]
+                    draft = draft.replace(f"[{num_str}]", f"[출처: {actual_source}]")
+
+    # 2. 상품명이 일부("미국배당다우존스")만 추출되어도 사내 DB와 매칭해 총보수 수치 이중 검사
     extracted_name = re.sub(r"\s+", "", state.get("etf_name", ""))
     matched_db_info = None
     matched_full_name = ""
@@ -287,7 +335,6 @@ def code_verification_node(state: AgentState):
 
     if matched_db_info and "보수" in draft:
         expected_fee = matched_db_info["총보수"]
-        # 글자가 아닌 값으로 비교 ('0.50%'와 '0.5%'를 같은 값으로 인정)
         expected_value = float(expected_fee.rstrip("%"))
         draft_values = {float(v) for v in re.findall(r"(\d+(?:\.\d+)?)\s*%", draft)}
         if expected_value not in draft_values:

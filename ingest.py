@@ -70,11 +70,16 @@ def main():
         shutil.rmtree(persist_dir)
         print("기존 'chroma_db' 폴더를 초기화했습니다.")
 
-    print("3. 구글 임베딩 모델로 변환하여 로컬 DB에 저장합니다...")
+print("3. 구글 임베딩 모델로 변환하여 임시 DB에 우선 저장합니다...")
     embeddings = GoogleGenerativeAIEmbeddings(
         model="models/gemini-embedding-001",
         google_api_key=API_KEY
     )
+
+    # 기존 DB를 바로 지우지 않고 임시 폴더(_temp)에 먼저 구축
+    temp_persist_dir = "./chroma_db_temp"
+    if os.path.exists(temp_persist_dir):
+        shutil.rmtree(temp_persist_dir)
 
     batch_size = 10
     for i in range(0, len(splits), batch_size):
@@ -82,13 +87,16 @@ def main():
         print(f"  - 진행 상황: {i+1} ~ {min(i+batch_size, len(splits))} 번째 조각 저장 중...")
 
         success = False
-        while not success:
+        retry_count = 0
+        max_retries = 3  # 무한 루프 방지를 위한 최대 재시도 횟수 설정
+
+        while not success and retry_count < max_retries:
             try:
                 if i == 0:
                     vector_store = Chroma.from_documents(
                         documents=batch,
                         embedding=embeddings,
-                        persist_directory=persist_dir,
+                        persist_directory=temp_persist_dir,
                         collection_name="ace_etf_docs"
                     )
                 else:
@@ -97,13 +105,25 @@ def main():
                 success = True
                 time.sleep(2)
             except ResourceExhausted:
-                print("  [경고] API 1분 요청 한도(429) 초과. 60초 동안 대기 후 다시 시도합니다...")
+                retry_count += 1
+                print(f"  [경고] API 1분 요청 한도 초과. 60초 대기 후 재시도 ({retry_count}/{max_retries})...")
                 time.sleep(60)
             except Exception as e:
-                print(f"  [에러 발생] {e}")
+                retry_count += 1
+                print(f"  [에러 발생] {e}. 10초 대기 후 재시도 ({retry_count}/{max_retries})...")
                 time.sleep(10)
+        
+        if not success:
+            print("치명적 오류: 최대 재시도 횟수를 초과하여 DB 구축을 중단합니다. 기존 DB는 안전하게 유지됩니다.")
+            shutil.rmtree(temp_persist_dir)
+            return
 
-    print("완료! 메타데이터가 포함된 새 'chroma_db' 구축이 완료되었습니다.")
+    # 모든 저장이 성공적으로 끝난 후 기존 DB를 안전하게 덮어쓰기
+    persist_dir = "./chroma_db"
+    if os.path.exists(persist_dir):
+        shutil.rmtree(persist_dir)
+    os.rename(temp_persist_dir, persist_dir)
+    print("완료! 메타데이터가 포함된 새 'chroma_db' 교체가 안전하게 완료되었습니다.")
 
 if __name__ == "__main__":
     main()
